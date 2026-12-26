@@ -1,0 +1,257 @@
+"""Market-data ingestion: Angel SmartAPI provider, validation, caching, resampling.
+No candle or quote is used for alerts unless it passes validation (stale/missing/duplicate checks)."""
+from __future__ import annotations
+import logging, math, threading, time
+from dataclasses import dataclass, field
+from pathlib import Path
+import numpy as np
+import pandas as pd
+
+log = logging.getLogger(__name__)
+INTERVAL_MIN = {"ONE_MINUTE": 1, "FIVE_MINUTE": 5, "FIFTEEN_MINUTE": 15, "THIRTY_MINUTE": 30, "ONE_HOUR": 60, "ONE_DAY": 1440}
+
+
+class DataError(RuntimeError):
+    pass
+
+
+class RateLimiter:
+    def __init__(self, per_sec: float):
+        self.gap, self.lock, self.last = 1.0 / per_sec, threading.Lock(), 0.0
+
+    def wait(self):
+        with self.lock:
+            d = self.last + self.gap - time.monotonic()
+            if d > 0:
+                time.sleep(d)
+            self.last = time.monotonic()
+
+
+@dataclass
+class Report:
+    ok: bool = True
+    reasons: list = field(default_factory=list)
+    duplicates: int = 0
+    missing_ratio: float = 0.0
+    stale: bool = False
+    last_ts: pd.Timestamp | None = None
+
+
+def to_frame(rows, tz="Asia/Kolkata") -> pd.DataFrame:
+    df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+    if df.empty:
+        return df.set_index(pd.DatetimeIndex([], tz=tz))
+    ts = pd.to_datetime(df["ts"])
+    ts = ts.dt.tz_localize(tz) if ts.dt.tz is None else ts.dt.tz_convert(tz)
+    df = df.drop(columns="ts")
+    df.index = pd.DatetimeIndex(ts, name="ts")
+    return df.astype(float)
+
+
+def validate_candles(df: pd.DataFrame, interval: str, now: pd.Timestamp, cfg: dict, cal, check_stale=True) -> tuple[pd.DataFrame, Report]:
+    rep = Report()
+    if df is None or df.empty:
+        rep.ok, rep.reasons = False, ["no data"]
+        return pd.DataFrame(), rep
+    n0 = len(df)
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    rep.duplicates = n0 - len(df)
+    bad = (df[["open", "high", "low", "close"]] <= 0).any(axis=1) | (df.high < df.low) | \
+          (df.high < df[["open", "close"]].max(axis=1) - 1e-9) | (df.low > df[["open", "close"]].min(axis=1) + 1e-9) | df.isna().any(axis=1)
+    if bad.any():
+        rep.reasons.append(f"dropped {int(bad.sum())} malformed candles")
+        df = df[~bad]
+    if df.empty:
+        rep.ok = False
+        return df, rep
+    m = INTERVAL_MIN[interval]
+    rep.last_ts = df.index[-1]
+    if m < 1440:
+        exp_per_day = math.ceil(375 / m)
+        days = df.groupby(df.index.date).size()
+        full = days.iloc[:-1] if len(days) > 1 else days.iloc[0:0]
+        if len(full):
+            rep.missing_ratio = float(max(0.0, 1 - full.sum() / (exp_per_day * len(full))))
+            if rep.missing_ratio > cfg["data"]["max_missing_ratio"]:
+                rep.ok = False
+                rep.reasons.append(f"missing candle ratio {rep.missing_ratio:.1%} > limit")
+        if check_stale and cal.is_open(now):
+            age = (now - df.index[-1]).total_seconds() / 60
+            if age > m * (1 + cfg["data"]["stale_candle_grace_bars"]):
+                rep.stale, rep.ok = True, False
+                rep.reasons.append(f"stale: last candle {df.index[-1]:%H:%M}, age {age:.0f} min")
+    elif check_stale:
+        ld = cal.last_trading_day(now.date() - pd.Timedelta(days=0 if now.time() > cal.session(now.date())[1].time() and cal.is_trading_day(now.date()) else 1))
+        if df.index[-1].date() < ld - pd.Timedelta(days=3):
+            rep.stale, rep.ok = True, False
+            rep.reasons.append(f"stale daily data: last {df.index[-1].date()}")
+    return df, rep
+
+
+def completed_only(df: pd.DataFrame, interval: str, now: pd.Timestamp, cal=None) -> pd.DataFrame:
+    """Drop still-forming candles. Intraday bar end = min(start+interval, that day's session close);
+    the daily candle counts only once the session has closed (+10 min settle)."""
+    if df.empty:
+        return df
+    m = INTERVAL_MIN[interval]
+    if m >= 1440:
+        today = now.date()
+        if cal is not None and cal.is_trading_day(today) and now >= cal.session(today)[1] + pd.Timedelta(minutes=10):
+            return df
+        return df[df.index.date < today]
+    end = pd.Series(df.index + pd.Timedelta(minutes=m), index=df.index)
+    if cal is not None:
+        cl = {d: cal.session(d)[1] for d in set(df.index.date)}
+        end = pd.Series([min(e, cl[d]) for e, d in zip(end, df.index.date)], index=df.index)
+    return df[(end <= now + pd.Timedelta(seconds=1)).to_numpy()]
+
+
+def resample_ohlcv(df: pd.DataFrame, rule: str, offset: str | None = None) -> pd.DataFrame:
+    kw = {"offset": offset, "origin": "start_day"} if offset else {}
+    out = df.resample(rule, **kw).agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+    return out.dropna(subset=["open"])
+
+
+def weekly_from_daily(daily: pd.DataFrame) -> pd.DataFrame:
+    return resample_ohlcv(daily, "W-FRI")
+
+
+def h4_from_h1(h1: pd.DataFrame) -> pd.DataFrame:
+    """4-hour bars anchored to the NSE session: first 4 hourly bars (09:15-13:15), then the remainder (13:15-close)."""
+    if h1.empty:
+        return h1
+    g = h1.copy()
+    g["_d"] = g.index.date
+    g["_b"] = g.groupby("_d").cumcount() // 4
+    out = g.groupby(["_d", "_b"]).agg(ts=("close", lambda s: s.index[0]), open=("open", "first"), high=("high", "max"),
+                                       low=("low", "min"), close=("close", "last"), volume=("volume", "sum"))
+    out.index = pd.DatetimeIndex(out["ts"], name="ts")
+    return out.drop(columns="ts")
+
+
+class AngelProvider:
+    """Read-only SmartAPI access: candles, historical OI, quotes. All calls rate-limited with retries."""
+    def __init__(self, smart, cfg: dict):
+        self.smart, self.cfg = smart, cfg
+        a = cfg["angel"]
+        self.rl, self.retries, self.backoff = RateLimiter(a["rate_limit_per_sec"]), a["retries"], a["backoff_seconds"]
+        self.tz = cfg["session"]["tz"]
+        timeout = a.get("timeout", 30)
+        if hasattr(smart, "timeout"):
+            smart.timeout = timeout
+
+    def _call(self, fn, *args):
+        last = None
+        for i in range(self.retries):
+            self.rl.wait()
+            try:
+                r = fn(*args)
+                if isinstance(r, dict) and r.get("status") is False:
+                    msg = str(r.get("message", ""))
+                    last = DataError(f"{msg} ({r.get('errorcode')})")
+                    if "access rate" in msg.lower() or "exceed" in msg.lower() or "too many requests" in msg.lower() or r.get("errorcode") in ("AB1021", "AB1004", "AB2001"):
+                        if i + 1 < self.retries:
+                            time.sleep(max(65, self.backoff) * (2 ** i))
+                        continue
+                    raise last
+                return r
+            except DataError:
+                raise
+            except Exception as e:
+                last = e
+                time.sleep(self.backoff * (2 ** i))
+        raise DataError(f"API call failed after retries: {last}")
+
+    def candles(self, exch: str, token: str, interval: str, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+        step = pd.Timedelta(days=self.cfg["angel"]["hist_max_days"][interval])
+        frames, cur = [], start
+        while cur < end:
+            nxt = min(cur + step, end)
+            params = {"exchange": exch, "symboltoken": token, "interval": interval,
+                      "fromdate": cur.strftime("%Y-%m-%d %H:%M"), "todate": nxt.strftime("%Y-%m-%d %H:%M")}
+            r = self._call(self.smart.getCandleData, params)
+            rows = (r or {}).get("data") or []
+            if rows:
+                frames.append(to_frame(rows, self.tz))
+            cur = nxt
+        return pd.concat(frames).sort_index() if frames else pd.DataFrame()
+
+    def open_interest(self, exch: str, token: str, interval: str, start, end) -> pd.DataFrame | None:
+        fn = getattr(self.smart, "getOIData", None)
+        if fn is None:
+            log.warning("Installed smartapi-python has no getOIData; OI unavailable (upgrade the SDK)")
+            return None
+        params = {"exchange": exch, "symboltoken": token, "interval": interval,
+                  "fromdate": start.strftime("%Y-%m-%d %H:%M"), "todate": end.strftime("%Y-%m-%d %H:%M")}
+        r = self._call(fn, params)
+        rows = (r or {}).get("data") or []
+        if not rows:
+            return None
+        recs = [(x.get("time") or x.get("timestamp"), x.get("oi")) if isinstance(x, dict) else (x[0], x[1]) for x in rows]
+        df = pd.DataFrame(recs, columns=["ts", "oi"])
+        ts = pd.to_datetime(df["ts"])
+        ts = ts.dt.tz_localize(self.tz) if ts.dt.tz is None else ts.dt.tz_convert(self.tz)
+        df.index = pd.DatetimeIndex(ts, name="ts")
+        return df[["oi"]].astype(float).sort_index()
+
+    def quotes(self, exch: str, tokens: list[str], mode: str = "FULL") -> dict[str, dict]:
+        out, b = {}, self.cfg["angel"]["quote_batch"]
+        for i in range(0, len(tokens), b):
+            r = self._call(self.smart.getMarketData, mode, {exch: tokens[i:i + b]})
+            for q in ((r or {}).get("data") or {}).get("fetched", []):
+                out[str(q.get("symbolToken"))] = q
+        return out
+
+
+class CandleStore:
+    """Incremental candle cache (memory + CSV). Refreshes only when a new bar should exist."""
+    def __init__(self, provider: AngelProvider | None, cfg: dict, cal):
+        self.p, self.cfg, self.cal = provider, cfg, cal
+        self.mem: dict[tuple, pd.DataFrame] = {}
+        self.dir = Path(cfg["data"]["cache_dir"]); self.dir.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, exch, token, interval): return self.dir / f"{exch}_{token}_{interval}.csv"
+
+    def _load(self, key):
+        if key in self.mem:
+            return self.mem[key]
+        p = self._path(*key)
+        if p.exists():
+            df = pd.read_csv(p, index_col=0, parse_dates=True)
+            df.index = pd.to_datetime(df.index, utc=True).tz_convert(self.cfg["session"]["tz"])
+            self.mem[key] = df
+            return df
+        return pd.DataFrame()
+
+    def get(self, exch: str, token: str, interval: str, now: pd.Timestamp, refresh=True) -> pd.DataFrame:
+        key = (exch, token, interval)
+        df = self._load(key)
+        m = INTERVAL_MIN[interval]
+        
+        # Avoid refetching daily bars during market hours if yesterday's closed bar is already cached
+        if interval == "ONE_DAY" and not df.empty and self.cal is not None:
+            today = now.date()
+            is_open = self.cal.is_open(now)
+            session_end = self.cal.session(today)[1] if self.cal.is_trading_day(today) else now
+            if is_open or now < session_end:
+                last_td = self.cal.last_trading_day(today - pd.Timedelta(days=1))
+                if df.index[-1].date() >= last_td:
+                    return df
+
+        due = df.empty or (refresh and self.p is not None and (now - df.index[-1]).total_seconds() / 60 >= m)
+        if due and self.p is not None:
+            lb = self.cfg["data"]["lookback_days"][interval]
+            start = (df.index[-1] - pd.Timedelta(minutes=m * 3)) if not df.empty else now - pd.Timedelta(days=lb)
+            try:
+                new = self.p.candles(exch, token, interval, start.tz_convert(self.cfg["session"]["tz"]), now)
+                if not new.empty:
+                    df = pd.concat([df, new])
+                    df = df[~df.index.duplicated(keep="last")].sort_index()
+                    df = df[df.index >= now - pd.Timedelta(days=lb + 5)]
+                    self.mem[key] = df
+                    df.to_csv(self._path(*key))
+            except Exception as e:
+                log.warning("Candle fetch failed for %s %s (%s): %s", exch, token, interval, e)
+                if df.empty:
+                    raise
+        return df

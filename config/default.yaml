@@ -1,0 +1,149 @@
+# All thresholds are configurable. Override with config/local.yaml or --set section.key=value
+session:
+  tz: Asia/Kolkata
+  open: "09:15"
+  close: "15:30"
+  holidays_file: config/holidays.txt        # one YYYY-MM-DD per line (NSE holiday list; maintain yearly)
+  special_sessions: {}                      # e.g. {"2026-11-08": {open: "18:15", close: "19:15"}}  (Muhurat etc.)
+  monthly_expiry_weekday: 1                 # 0=Mon..6=Sun. VERIFY against NSE circulars (changes over time)
+
+angel:
+  scrip_master_url: https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json
+  # Max days per getCandleData request (VERIFY against current SmartAPI docs; limits change)
+  hist_max_days: {ONE_MINUTE: 30, FIVE_MINUTE: 60, FIFTEEN_MINUTE: 100, ONE_HOUR: 60, ONE_DAY: 365}
+  rate_limit_per_sec: 2.0                   # stay below documented historical-API limit
+  retries: 4
+  backoff_seconds: 1.5
+  quote_batch: 50
+  timeout: 30                               # HTTP timeout in seconds (SDK default was 7s)
+  use_websocket: true                       # Stream live market data via SmartWebSocketV2
+  ws_mode: 2                                # 1=LTP, 2=QUOTE, 3=SNAP_QUOTE
+  ws_stale_seconds: 30
+
+data:
+  cache_dir: cache
+  stale_quote_seconds: 30
+  stale_candle_grace_bars: 1.5
+  max_missing_ratio: 0.05
+  max_intraday_scan_seconds: 240
+  max_swing_scan_seconds: 600
+  lookback_days: {FIVE_MINUTE: 10, FIFTEEN_MINUTE: 30, ONE_HOUR: 60, ONE_DAY: 365}
+
+universe:
+  nse_reference_csv: null                   # path to NSE's official F&O stock list CSV (column SYMBOL), downloaded by you
+  fo_ban_file: null                         # optional text file: one symbol per line (NSE F&O ban list)
+  rollover_days: 3                          # use next-month future when <= N days to expiry
+  exclude: []
+
+benchmark:
+  nifty_name: "Nifty 50"
+sectors:
+  map_csv: config/sector_map.csv            # columns: symbol,sector
+  index_names: {}                           # sector -> index name in scrip master, e.g. {"BANK": "Nifty Bank"}
+
+intraday:
+  min_bars: 60
+  atr_period: 14
+  htf_left: 3
+  htf_right: 3
+  left: 2
+  right: 2
+  shift_types: [CHoCH, BOS]                 # which 15m structure breaks qualify
+  shift_lookback: 10                        # 15m bars
+  same_session_only: true                   # the 15m shift must occur in the current session
+  sweep_window: 12                          # 15m bars before the shift
+  min_break_atr: 0.15                       # minimum close margin beyond 15m pivot level (x ATR)
+  min_break_close_pos: 0.55                 # minimum close position within 15m break bar range
+  retest_tolerance_atr: 0.25                # max 15m close dip below broken level before invalidation
+  disp_atr: 1.0                             # displacement body >= x * ATR(15m)
+  disp_close_pos: 0.55                      # minimum close position within displacement bar range
+  fvg_min_atr: 0.1
+  vwap_required: true
+  require_volume: true
+  rvol_min: 1.2
+  rvol_lookback_days: 10
+  require_5m_trend: true                    # 5m structure trend must remain aligned at signal time
+  allow_counter_trend: false
+  max_extension_atr: 1.5                    # price farther than this above zone => wait for retest
+  sl_buffer_atr: 0.1
+  min_rr: 1.5
+  fallback_target_r: [2.0, 3.0]
+  oi_lookback_bars: 12                      # 15m futures bars for OI change
+  last_entry_time: "14:45"
+  candidate_filter:
+    enabled: true                           # Pre-screen candidates using quotes to avoid API timeout during market hours
+    max_candidates: 35                      # Max stocks to deep-scan with multi-timeframe candles per cycle
+    min_volume: 50000                       # Min trade volume filter
+    prioritize_alerts: true                 # Always include stocks with existing open alerts
+
+swing:
+  min_bars_daily: 120
+  atr_period: 14
+  left: 3
+  right: 3
+  weekly_left: 2
+  weekly_right: 2
+  weekly_ema: 10
+  zone_lookback_bars: 40                    # daily bars
+  zone_touch_bars: 6
+  breakout_lookback_bars: 3
+  min_break_atr: 0.20                       # minimum daily close margin beyond broken level (x ATR)
+  breakout_rvol: 1.3
+  breakout_close_pos: 0.6                   # close in top 40% of bar range
+  retest_tolerance_atr: 0.25                # max 4h close dip below broken level after breakout day
+  require_4h_trend: true                    # 4h structure trend must remain aligned for pullback confirmation
+  rs_days: 20
+  rs_min: 0.0                               # stock return minus NIFTY return over rs_days
+  require_rs: true
+  fvg_min_atr: 0.1
+  sl_buffer_atr: 0.25
+  breakout_sl_atr: 1.0
+  min_rr: 2.0
+  fallback_target_r: [2.0, 3.5]
+  allow_counter_trend: false
+
+risk:
+  high_atr_pct: 3.5
+  low_turnover_inr: 50000000                # avg daily turnover below this => liquidity caution
+  gap_risk_atr: 1.0
+
+notify:
+  console: true
+  telegram: false                           # needs TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID env vars
+  email: false                              # needs SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, EMAIL_TO env vars
+  min_grade: C
+
+scheduler:
+  intraday_interval_minutes: 5
+  premarket_time: "08:45"
+  first_scan_offset_min: 10
+  last_scan_before_close_min: 15
+  swing_after_close_min: 20
+  outcome_expiry_bars: {INTRADAY: 60, SWING: 15}   # 5m bars / daily bars
+
+backtest:
+  capital: 1000000
+  risk_per_trade: 1000
+  slippage_bps: {INTRADAY: 5, SWING: 8}
+  entry_valid_bars: {INTRADAY: 12, SWING: 30}      # 5m bars / 1h bars
+  max_hold_bars: {INTRADAY: 999, SWING: 105}       # 105 x 1h ~ 15 trading days; intraday force-exits at 15:15
+  step_bars: {INTRADAY: 3, SWING: 1}               # decision cadence (5m bars / daily bars)
+  oos_fraction: 0.3
+  min_oos_trades: 100
+  min_oos_profit_factor: 1.1
+  # Statutory/brokerage rates change. VERIFY before trusting results.
+  costs:
+    brokerage_flat: 20
+    brokerage_pct: 0.0003
+    exch_txn_pct: 0.0000297
+    sebi_pct: 0.000001
+    gst_pct: 0.18
+    stt_intraday_sell_pct: 0.00025
+    stt_delivery_pct: 0.001
+    stamp_intraday_buy_pct: 0.00003
+    stamp_delivery_buy_pct: 0.00015
+    stt_futures_sell_pct: 0.0002
+    exch_txn_futures_pct: 0.0000173
+    stamp_futures_buy_pct: 0.00002
+  swing_bull_product: DELIVERY     # DELIVERY (cash) or FUTURES cost model
+  swing_bear_product: FUTURES      # bearish swing needs futures (cash shorts cannot be held overnight)

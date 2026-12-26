@@ -1,0 +1,132 @@
+
+    
+  
+    return out.drop(columns="ts")
+
+
+class AngelProvider:
+    """Read-only SmartAPI access: candles, historical OI, quotes. All calls rate-limited with retries."""
+    def __init__(self, smart, cfg: dict):
+        self.smart, self.cfg = smart, cfg
+        a = cfg["angel"]
+        self.rl, self.retries, self.backoff = RateLimiter(a["rate_limit_per_sec"]), a["retries"], a["backoff_seconds"]
+        self.tz = cfg["session"]["tz"]
+        timeout = a.get("timeout", 30)
+        if hasattr(smart, "timeout"):
+            smart.timeout = timeout
+
+    def _call(self, fn, *args):
+        last = None
+        for i in range(self.retries):
+            self.rl.wait()
+            try:
+                r = fn(*args)
+                if isinstance(r, dict) and r.get("status") is False:
+                    msg = str(r.get("message", ""))
+                    last = DataError(f"{msg} ({r.get('errorcode')})")
+                    if "access rate" in msg.lower() or "exceed" in msg.lower() or "too many requests" in msg.lower() or r.get("errorcode") in ("AB1021", "AB1004", "AB2001"):
+                        if i + 1 < self.retries:
+                            time.sleep(max(65, self.backoff) * (2 ** i))
+                        continue
+                    raise last
+                return r
+            except DataError:
+                raise
+            except Exception as e:
+                last = e
+                time.sleep(self.backoff * (2 ** i))
+        raise DataError(f"API call failed after retries: {last}")
+
+    def candles(self, exch: str, token: str, interval: str, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+        step = pd.Timedelta(days=self.cfg["angel"]["hist_max_days"][interval])
+        frames, cur = [], start
+        while cur < end:
+            nxt = min(cur + step, end)
+            params = {"exchange": exch, "symboltoken": token, "interval": interval,
+                      "fromdate": cur.strftime("%Y-%m-%d %H:%M"), "todate": nxt.strftime("%Y-%m-%d %H:%M")}
+            r = self._call(self.smart.getCandleData, params)
+            rows = (r or {}).get("data") or []
+            if rows:
+                frames.append(to_frame(rows, self.tz))
+            cur = nxt
+        return pd.concat(frames).sort_index() if frames else pd.DataFrame()
+
+    def open_interest(self, exch: str, token: str, interval: str, start, end) -> pd.DataFrame | None:
+        fn = getattr(self.smart, "getOIData", None)
+        if fn is None:
+            log.warning("Installed smartapi-python has no getOIData; OI unavailable (upgrade the SDK)")
+            return None
+        params = {"exchange": exch, "symboltoken": token, "interval": interval,
+                  "fromdate": start.strftime("%Y-%m-%d %H:%M"), "todate": end.strftime("%Y-%m-%d %H:%M")}
+        r = self._call(fn, params)
+        rows = (r or {}).get("data") or []
+        if not rows:
+            return None
+        recs = [(x.get("time") or x.get("timestamp"), x.get("oi")) if isinstance(x, dict) else (x[0], x[1]) for x in rows]
+        df = pd.DataFrame(recs, columns=["ts", "oi"])
+        ts = pd.to_datetime(df["ts"])
+        ts = ts.dt.tz_localize(self.tz) if ts.dt.tz is None else ts.dt.tz_convert(self.tz)
+        df.index = pd.DatetimeIndex(ts, name="ts")
+        return df[["oi"]].astype(float).sort_index()
+
+    def quotes(self, exch: str, tokens: list[str], mode: str = "FULL") -> dict[str, dict]:
+        out, b = {}, self.cfg["angel"]["quote_batch"]
+        for i in range(0, len(tokens), b):
+            r = self._call(self.smart.getMarketData, mode, {exch: tokens[i:i + b]})
+            for q in ((r or {}).get("data") or {}).get("fetched", []):
+                out[str(q.get("symbolToken"))] = q
+        return out
+
+
+class CandleStore:
+    """Incremental candle cache (memory + CSV). Refreshes only when a new bar should exist."""
+    def __init__(self, provider: AngelProvider | None, cfg: dict, cal):
+        self.p, self.cfg, self.cal = provider, cfg, cal
+        self.mem: dict[tuple, pd.DataFrame] = {}
+        self.dir = Path(cfg["data"]["cache_dir"]); self.dir.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, exch, token, interval): return self.dir / f"{exch}_{token}_{interval}.csv"
+
+    def _load(self, key):
+        if key in self.mem:
+            return self.mem[key]
+        p = self._path(*key)
+        if p.exists():
+            df = pd.read_csv(p, index_col=0, parse_dates=True)
+            df.index = pd.to_datetime(df.index, utc=True).tz_convert(self.cfg["session"]["tz"])
+            self.mem[key] = df
+            return df
+        return pd.DataFrame()
+
+    def get(self, exch: str, token: str, interval: str, now: pd.Timestamp, refresh=True) -> pd.DataFrame:
+        key = (exch, token, interval)
+        df = self._load(key)
+        m = INTERVAL_MIN[interval]
+        
+        # Avoid refetching daily bars during market hours if yesterday's closed bar is already cached
+        if interval == "ONE_DAY" and not df.empty and self.cal is not None:
+            today = now.date()
+            is_open = self.cal.is_open(now)
+            session_end = self.cal.session(today)[1] if self.cal.is_trading_day(today) else now
+            if is_open or now < session_end:
+                last_td = self.cal.last_trading_day(today - pd.Timedelta(days=1))
+                if df.index[-1].date() >= last_td:
+                    return df
+
+        due = df.empty or (refresh and self.p is not None and (now - df.index[-1]).total_seconds() / 60 >= m)
+        if due and self.p is not None:
+            lb = self.cfg["data"]["lookback_days"][interval]
+            start = (df.index[-1] - pd.Timedelta(minutes=m * 3)) if not df.empty else now - pd.Timedelta(days=lb)
+            try:
+                new = self.p.candles(exch, token, interval, start.tz_convert(self.cfg["session"]["tz"]), now)
+                if not new.empty:
+                    df = pd.concat([df, new])
+                    df = df[~df.index.duplicated(keep="last")].sort_index()
+                    df = df[df.index >= now - pd.Timedelta(days=lb + 5)]
+                    self.mem[key] = df
+                    df.to_csv(self._path(*key))
+            except Exception as e:
+                log.warning("Candle fetch failed for %s %s (%s): %s", exch, token, interval, e)
+                if df.empty:
+                    raise
+

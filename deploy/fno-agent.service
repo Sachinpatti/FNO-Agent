@@ -1,0 +1,15 @@
+[Unit]
+Description=NSE F&O Smart Money alert agent (read-only)
+After=network-online.target
+
+[Service]
+User=fno
+WorkingDirectory=/opt/fno_agent
+EnvironmentFile=/etc/fno-agent.env        # chmod 600, root-owned; or use LoadCredential= / a secrets manager
+ExecStart=/opt/fno_agent/.venv/bin/python -m fnoscan.main run
+Restart=always
+RestartSec=20
+Environment=TZ=Asia/Kolkata
+
+[Install]
+WantedBy=multi-user.target
